@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/colorBackground">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="⚠ Important Disclaimer"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:textColor="@color/colorWarning"
+            android:layout_marginBottom="20dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="This application is NOT a medical device and has NOT been approved by any regulatory authority (FDA, CE, or equivalent).\n\nVitalsApp uses remote photoplethysmography (rPPG) — a technology that detects subtle color changes in your skin caused by blood flow. While this method can provide approximate measurements, it has significant limitations:\n\n• Heart rate estimates may vary ±10–15 BPM from clinical measurements.\n\n• Blood pressure estimation via camera is experimental and unvalidated. Results are highly approximate and should NOT be used for medical decisions.\n\n• Readings can be affected by lighting, movement, skin tone, and many other factors.\n\nDO NOT use this app to:\n• Diagnose any medical condition\n• Replace a visit to a doctor\n• Monitor acute symptoms\n• Make medication decisions\n\nAlways consult a qualified healthcare professional for medical concerns. If you are experiencing chest pain, shortness of breath, or other emergency symptoms, call emergency services immediately."
+            android:textSize="15sp"
+            android:textColor="@color/colorTextPrimary"
+            android:lineSpacingMultiplier="1.5"
+            android:layout_marginBottom="24dp" />
+
+        <CheckBox
+            android:id="@+id/cbUnderstood"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="I understand this app is not a medical device and I will not use it for medical decisions."
+            android:textSize="15sp"
+            android:textColor="@color/colorTextPrimary"
+            android:layout_marginBottom="24dp" />
+
+        <Button
+            android:id="@+id/btnContinue"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:text="Continue"
+            android:textSize="16sp"
+            android:backgroundTint="@color/colorPrimary" />
+
+    </LinearLayout>
+</ScrollView>

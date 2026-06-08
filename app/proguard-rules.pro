@@ -1,0 +1,2 @@
+-keep class com.vitals.app.** { *; }
+-keep class com.google.mlkit.** { *; }

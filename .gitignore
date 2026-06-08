@@ -1,0 +1,80 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.aar
+
+# ART/Dalvik VM files
+*.dex
+
+# Java/Kotlin class files
+*.class
+
+# Generated files
+bin/
+gen/
+out/
+
+# Gradle files
+.gradle/
+build/
+*/build/
+local.properties
+
+# Android Studio
+.idea/
+*.iml
+.idea/caches/
+.idea/libraries/
+.idea/modules.xml
+.idea/workspace.xml
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+
+# IntelliJ
+out/
+
+# Keystore files
+*.jks
+*.keystore
+*.pem
+
+# Signing configs
+signing.properties
+key.properties
+
+# Log files
+*.log
+
+# Android captures
+captures/
+
+# Native build
+.externalNativeBuild/
+.cxx/
+
+# Google Services
+google-services.json
+
+# Firebase Crashlytics
+com_crashlytics_export_strings.xml
+
+# NDK
+obj/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# Kotlin
+.kotlin/
+
+# Profiling
+*.hprof
+
+# Temporary files
+*.tmp
+*.temp
