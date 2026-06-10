@@ -41,12 +41,14 @@ class ResultsFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        val hrBpm  = arguments?.getInt("hr_bpm") ?: 0
-        val hrConf = arguments?.getFloat("hr_conf") ?: 0f
-        val sysBp  = arguments?.getInt("sys_bp").let { if (it == -1) null else it }
-        val diaBp  = arguments?.getInt("dia_bp").let { if (it == -1) null else it }
-        val scanDur = arguments?.getInt("scan_dur") ?: 0
-        val ts     = arguments?.getLong("timestamp") ?: System.currentTimeMillis()
+        val hrBpm   = arguments?.getInt("hr_bpm", 0) ?: 0
+        val hrConf  = arguments?.getFloat("hr_conf", 0f) ?: 0f
+        val sysBpRaw = arguments?.getInt("sys_bp", -1) ?: -1
+        val diaBpRaw = arguments?.getInt("dia_bp", -1) ?: -1
+        val sysBp   = if (sysBpRaw == -1) null else sysBpRaw
+        val diaBp   = if (diaBpRaw == -1) null else diaBpRaw
+        val scanDur = arguments?.getInt("scan_dur", 0) ?: 0
+        val ts      = arguments?.getLong("timestamp", System.currentTimeMillis()) ?: System.currentTimeMillis()
 
         val vitals = VitalSigns(
             heartRateBpm = hrBpm,

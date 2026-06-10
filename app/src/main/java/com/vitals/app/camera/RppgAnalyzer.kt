@@ -11,13 +11,20 @@ import com.google.mlkit.vision.face.FaceDetector
 import com.vitals.app.model.ScanFrame
 import com.vitals.app.model.SignalQuality
 import com.vitals.app.processing.SignalProcessor
-import java.nio.ByteBuffer
+import kotlin.math.sqrt
 
 @ExperimentalGetImage
 class RppgAnalyzer(
     private val processor: SignalProcessor,
     private val faceDetector: FaceDetector,
-    private val onFrameResult: (bpm: Double?, confidence: Float, quality: SignalQuality, faceBounds: Rect?) -> Unit
+    private val onFrameResult: (
+        bpm: Double?,
+        confidence: Float,
+        quality: SignalQuality,
+        faceBounds: Rect?,
+        signalStd: Double,      // raw stddev — ViewModel uses this directly
+        debugInfo: String
+    ) -> Unit
 ) : ImageAnalysis.Analyzer {
 
     companion object {
@@ -25,143 +32,139 @@ class RppgAnalyzer(
         private const val FACE_DETECT_EVERY = 3
     }
 
-    private var frameCount = 0
-    private var lastBpm: Double? = null
-    private var lastConfidence: Float = 0f
+    private var frameCount    = 0
     private var lastKnownFace: Face? = null
+    private val greenHistory  = ArrayDeque<Double>(90)
 
     override fun analyze(imageProxy: ImageProxy) {
         frameCount++
-
         if (frameCount % FACE_DETECT_EVERY == 0) {
             val mediaImage = imageProxy.image
             if (mediaImage != null) {
-                val inputImage = InputImage.fromMediaImage(
-                    mediaImage, imageProxy.imageInfo.rotationDegrees
-                )
+                val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
                 faceDetector.process(inputImage)
-                    .addOnSuccessListener { faces ->
-                        lastKnownFace = faces.firstOrNull()
-                        if (faces.isEmpty()) Log.d(TAG, "No face detected")
-                        processFrame(imageProxy)
-                    }
-                    .addOnFailureListener { e ->
-                        Log.e(TAG, "Face detection failed: ${e.message}")
-                        processFrame(imageProxy)
-                    }
-                    .addOnCompleteListener {
-                        imageProxy.close()
-                    }
-            } else {
-                imageProxy.close()
-            }
+                    .addOnSuccessListener { faces -> lastKnownFace = faces.firstOrNull() }
+                    .addOnCompleteListener { processAndClose(imageProxy) }
+            } else { imageProxy.close() }
         } else {
-            processFrame(imageProxy)
-            imageProxy.close()
+            processAndClose(imageProxy)
         }
     }
 
-    private fun processFrame(imageProxy: ImageProxy) {
-        val face = lastKnownFace
+    private fun processAndClose(imageProxy: ImageProxy) {
+        try { process(imageProxy) } finally { imageProxy.close() }
+    }
+
+    private fun process(imageProxy: ImageProxy) {
+        val face       = lastKnownFace
         val faceBounds = face?.boundingBox
 
-        if (face != null && faceBounds != null) {
-            val (rMean, gMean, bMean) = extractRoiChannelMeans(imageProxy, faceBounds)
-
-            // DEBUG: log every 30 frames so you can see real pixel values in Logcat
-            if (frameCount % 30 == 0) {
-                Log.d(TAG, "Frame $frameCount | R=${rMean.toInt()} G=${gMean.toInt()} B=${bMean.toInt()} | face=${faceBounds.width()}x${faceBounds.height()}")
-            }
-
-            val frame = ScanFrame(rMean, gMean, bMean)
-            val cx = faceBounds.centerX().toFloat()
-            val cy = faceBounds.centerY().toFloat()
-            val quality = processor.addFrame(frame, cx, cy)
-
-            if (frameCount % 90 == 0) {
-                val result = processor.estimateHeartRateWithConfidence()
-                if (result != null) {
-                    lastBpm = result.first
-                    lastConfidence = result.second
-                    Log.d(TAG, "BPM estimate: ${result.first.toInt()} | confidence: ${(result.second * 100).toInt()}% | frames: ${processor.getFrameCount()}")
-                } else {
-                    Log.d(TAG, "No BPM yet — frames buffered: ${processor.getFrameCount()}")
-                }
-            }
-
-            onFrameResult(lastBpm, lastConfidence, quality, faceBounds)
-        } else {
-            val noFaceQuality = SignalQuality(motionScore = 0f, lightingScore = 0f, faceScore = 0f)
-            onFrameResult(null, 0f, noFaceQuality, null)
+        if (face == null || faceBounds == null) {
+            greenHistory.clear()   // reset signal history when face lost
+            onFrameResult(null, 0f, SignalQuality(0f, 0f, 0f), null, 0.0, "No face detected")
+            return
         }
+
+        val (rMean, gMean, bMean) = extractRoi(imageProxy, faceBounds)
+
+        greenHistory.addLast(gMean)
+        if (greenHistory.size > 90) greenHistory.removeFirst()
+
+        val gStd = if (greenHistory.size >= 10) sqrt(variance(greenHistory)) else 0.0
+
+        if (frameCount % 30 == 0) {
+            Log.d(TAG, "R=${rMean.toInt()} G=${gMean.toInt()} B=${bMean.toInt()} σ=${"%.3f".format(gStd)} buf=${processor.getFrameCount()}")
+        }
+
+        // Quality — used for UI indicators only; ViewModel decides whether to accept frame
+        val motionScore   = 1.0f  // motion handled by ViewModel via stability window
+        val lightingScore = when {
+            gMean < 30 || gMean > 230 -> 0.2f
+            gMean < 60 || gMean > 200 -> 0.6f
+            else -> 1.0f
+        }
+        val quality = SignalQuality(motionScore, lightingScore, 1.0f)
+
+        val statusText = when {
+            gStd < 0.05 -> "❌ FLAT — pixel extraction broken"
+            gStd < 0.3  -> "⚠ Weak (σ=${"%.2f".format(gStd)})"
+            gStd < 1.0  -> "✅ Fair (σ=${"%.2f".format(gStd)})"
+            else        -> "✅ Strong (σ=${"%.2f".format(gStd)})"
+        }
+        val debug = "R:${rMean.toInt()} G:${gMean.toInt()} B:${bMean.toInt()}\n$statusText | buf:${processor.getFrameCount()}"
+
+        // NOTE: We do NOT call processor.addFrame() here anymore.
+        // ViewModel decides when to accept frames based on stability window.
+        // Pass the raw pixel means and let ViewModel call addFrame when stable.
+
+        onFrameResult(
+            null,    // BPM computed by ViewModel on demand, not here
+            0f,
+            quality,
+            faceBounds,
+            gStd,
+            debug
+        )
     }
 
-    /**
-     * Extract mean R, G, B from the cheek band (20%-70% of face height).
-     * YUV_420_888 → RGB conversion using BT.601 coefficients.
-     */
-    private fun extractRoiChannelMeans(imageProxy: ImageProxy, faceBounds: Rect): Triple<Double, Double, Double> {
+    // Called by ViewModel when it decides the signal is stable enough
+    fun acceptFrame(rMean: Double, gMean: Double, bMean: Double, cx: Float, cy: Float): SignalQuality {
+        return processor.addFrame(ScanFrame(rMean, gMean, bMean), cx, cy)
+    }
+
+    // Expose last pixel values so ViewModel can call acceptFrame
+    var lastR = 128.0; var lastG = 128.0; var lastB = 128.0
+
+    private fun extractRoi(imageProxy: ImageProxy, face: Rect): Triple<Double, Double, Double> {
         return try {
-            val imgWidth  = imageProxy.width
-            val imgHeight = imageProxy.height
+            val iw = imageProxy.width; val ih = imageProxy.height
+            val roiL = face.left.coerceIn(0, iw - 1)
+            val roiR = face.right.coerceIn(0, iw - 1)
+            val roiT = (face.top + face.height() * 0.20).toInt().coerceIn(0, ih - 1)
+            val roiB = (face.top + face.height() * 0.70).toInt().coerceIn(0, ih - 1)
+            if (roiR <= roiL || roiB <= roiT) return Triple(128.0, 128.0, 128.0)
 
-            // Cheek band: 20%–70% of face height, full face width
-            val roiLeft   = faceBounds.left.coerceIn(0, imgWidth - 1)
-            val roiRight  = faceBounds.right.coerceIn(0, imgWidth - 1)
-            val roiTop    = (faceBounds.top + faceBounds.height() * 0.20).toInt().coerceIn(0, imgHeight - 1)
-            val roiBottom = (faceBounds.top + faceBounds.height() * 0.70).toInt().coerceIn(0, imgHeight - 1)
+            val yBuf = imageProxy.planes[0].buffer.also { it.rewind() }
+            val uBuf = imageProxy.planes[1].buffer.also { it.rewind() }
+            val vBuf = imageProxy.planes[2].buffer.also { it.rewind() }
+            val yRS = imageProxy.planes[0].rowStride
+            val uvRS = imageProxy.planes[1].rowStride
+            val uvPS = imageProxy.planes[1].pixelStride
 
-            if (roiRight <= roiLeft || roiBottom <= roiTop) {
-                Log.w(TAG, "Invalid ROI bounds — returning neutral")
-                return Triple(128.0, 128.0, 128.0)
-            }
-
-            val yPlane = imageProxy.planes[0]
-            val uPlane = imageProxy.planes[1]
-            val vPlane = imageProxy.planes[2]
-
-            val yBuf: ByteBuffer = yPlane.buffer.asReadOnlyBuffer()
-            val uBuf: ByteBuffer = uPlane.buffer.asReadOnlyBuffer()
-            val vBuf: ByteBuffer = vPlane.buffer.asReadOnlyBuffer()
-
-            val yRowStride  = yPlane.rowStride
-            val uvRowStride = uPlane.rowStride
-            val uvPixStride = uPlane.pixelStride
-
-            var rSum = 0.0; var gSum = 0.0; var bSum = 0.0
-            var count = 0
-
-            // Sample every 3rd pixel — enough for rPPG, fast on device
-            var row = roiTop
-            while (row < roiBottom) {
-                var col = roiLeft
-                while (col < roiRight) {
-                    val yIdx  = row * yRowStride + col
-                    val uvRow = row / 2
-                    val uvCol = col / 2
-                    val uvIdx = uvRow * uvRowStride + uvCol * uvPixStride
-
-                    if (yIdx < yBuf.capacity() && uvIdx < uBuf.capacity() && uvIdx < vBuf.capacity()) {
-                        val yVal = (yBuf.get(yIdx).toInt() and 0xFF).toDouble()
-                        val uVal = (uBuf.get(uvIdx).toInt() and 0xFF) - 128.0
-                        val vVal = (vBuf.get(uvIdx).toInt() and 0xFF) - 128.0
-
-                        rSum += (yVal + 1.13983 * vVal).coerceIn(0.0, 255.0)
-                        gSum += (yVal - 0.39465 * uVal - 0.58060 * vVal).coerceIn(0.0, 255.0)
-                        bSum += (yVal + 2.03211 * uVal).coerceIn(0.0, 255.0)
-                        count++
+            var rA = 0.0; var gA = 0.0; var bA = 0.0; var n = 0
+            var row = roiT
+            while (row < roiB) {
+                var col = roiL
+                while (col < roiR) {
+                    val yi = row * yRS + col
+                    val uvi = (row / 2) * uvRS + (col / 2) * uvPS
+                    if (yi < yBuf.limit() && uvi < uBuf.limit() && uvi < vBuf.limit()) {
+                        val Y = (yBuf.get(yi).toInt() and 0xFF).toDouble()
+                        val U = (uBuf.get(uvi).toInt() and 0xFF) - 128.0
+                        val V = (vBuf.get(uvi).toInt() and 0xFF) - 128.0
+                        rA += (Y + 1.13983 * V).coerceIn(0.0, 255.0)
+                        gA += (Y - 0.39465 * U - 0.58060 * V).coerceIn(0.0, 255.0)
+                        bA += (Y + 2.03211 * U).coerceIn(0.0, 255.0)
+                        n++
                     }
                     col += 3
                 }
                 row += 3
             }
-
-            if (count == 0) Triple(128.0, 128.0, 128.0)
-            else Triple(rSum / count, gSum / count, bSum / count)
-
+            val r = if (n == 0) 128.0 else rA / n
+            val g = if (n == 0) 128.0 else gA / n
+            val b = if (n == 0) 128.0 else bA / n
+            lastR = r; lastG = g; lastB = b
+            Triple(r, g, b)
         } catch (e: Exception) {
-            Log.e(TAG, "extractRoiChannelMeans error: ${e.message}")
+            Log.e(TAG, "extractRoi: ${e.message}")
             Triple(128.0, 128.0, 128.0)
         }
+    }
+
+    private fun variance(data: Collection<Double>): Double {
+        if (data.size < 2) return 0.0
+        val mean = data.average()
+        return data.sumOf { (it - mean) * (it - mean) } / data.size
     }
 }

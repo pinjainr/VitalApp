@@ -50,6 +50,10 @@ data class ScanFrame(
     val rMean: Double,
     val gMean: Double,
     val bMean: Double,
+    /** Upper-face green mean — used for BP pulse transit time only */
+    val foreheadG: Double = gMean,
+    /** Cheek green mean — used for BP pulse transit time only */
+    val cheekG: Double = gMean,
     val timestamp: Long = System.currentTimeMillis()
 )
 
