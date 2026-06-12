@@ -9,8 +9,8 @@ class SignalProcessor(private val targetFps: Int = 30) {
 
     companion object {
         private const val TAG = "SignalProcessor"
-        const val MIN_SCAN_SECONDS   = 20   // need 20s minimum for stable HR
-        const val IDEAL_SCAN_SECONDS = 40   // 40s total for HR + BP
+        const val MIN_SCAN_SECONDS   = 30   // need 20s minimum for stable HR
+        const val IDEAL_SCAN_SECONDS = 45   // 40s total for HR + BP
         const val MAX_BUFFER_SECONDS = 60
         const val HR_LOW_HZ          = 0.75  // 45 BPM
         const val HR_HIGH_HZ         = 3.0   // 180 BPM
@@ -258,12 +258,15 @@ class SignalProcessor(private val targetFps: Int = 30) {
 
     private fun estimatePTT(a: DoubleArray, b: DoubleArray): Double? {
         if (a.size < 60) return null
-        val n = minOf(a.size, b.size); val maxLag = targetFps / 2
-        var best = Double.MIN_VALUE; var lag = 0
-        for (l in 1..maxLag) {
+        val n = minOf(a.size, b.size)
+        val minLag = 2   // ignore 1-frame artefact when ROIs are still correlated
+        val maxLag = (targetFps * 0.4).toInt().coerceAtLeast(minLag + 1)
+        var best = Double.MIN_VALUE
+        var lag = 0
+        for (l in minLag..maxLag) {
             val c = (0 until n - l).sumOf { a[it] * b[it + l] }
             if (c > best) { best = c; lag = l }
         }
-        return if (lag == 0) null else lag.toDouble() / targetFps * 1000.0
+        return if (lag < minLag) null else lag.toDouble() / targetFps * 1000.0
     }
 }

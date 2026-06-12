@@ -60,6 +60,8 @@ data class ScanFrame(
 data class SignalQuality(
     val motionScore: Float,    // 0=lots of motion, 1=still
     val lightingScore: Float,  // 0=too dark/bright, 1=good
-    val faceScore: Float,      // 0=no face, 1=clear face
-    val overallGood: Boolean = motionScore > 0.6f && lightingScore > 0.5f && faceScore > 0.7f
+    val faceScore: Float,      // 0=no face / bad ROIs, 1=clear face
+    val signalScore: Float = 1.0f, // 0=no pulse, 1=good detrended pulse amplitude
+    val overallGood: Boolean = motionScore > 0.4f && lightingScore > 0.5f &&
+        faceScore > 0.7f && signalScore > 0.5f
 )

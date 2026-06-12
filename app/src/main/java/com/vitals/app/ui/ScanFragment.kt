@@ -22,6 +22,7 @@ import com.github.mikephil.charting.data.LineDataSet
 import com.google.android.material.card.MaterialCardView
 import com.vitals.app.R
 import com.vitals.app.model.SignalQuality
+import com.vitals.app.utils.FaceOverlayView
 
 @ExperimentalGetImage
 class ScanFragment : Fragment() {
@@ -29,6 +30,7 @@ class ScanFragment : Fragment() {
     private val viewModel: ScanViewModel by viewModels()
 
     private lateinit var previewView:     PreviewView
+    private lateinit var faceOverlayView: FaceOverlayView
     private lateinit var waveformChart:   LineChart
     private lateinit var tvStatus:        TextView
     private lateinit var tvDebug:         TextView
@@ -50,6 +52,8 @@ class ScanFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
 
         previewView      = view.findViewById(R.id.previewView)
+        previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+        faceOverlayView  = view.findViewById(R.id.faceOverlayView)
         waveformChart    = view.findViewById(R.id.waveformChart)
         tvStatus         = view.findViewById(R.id.tvStatus)
         tvDebug          = view.findViewById(R.id.tvDebug)
@@ -155,6 +159,11 @@ class ScanFragment : Fragment() {
                     tvStatus.text = "⚠️  Signal lost — hold still to restart"
                 }
 
+                is ScanState.Paused -> {
+                    showButton(scanning = true)
+                    tvStatus.text = "⏸  Signal dip — hold still (buffer preserved)"
+                }
+
                 is ScanState.Phase1 -> {
                     showButton(scanning = true)
                     progressBar.visibility = View.VISIBLE
@@ -228,15 +237,26 @@ class ScanFragment : Fragment() {
             fun icon(s: Float) = if (s > 0.5f) R.drawable.ic_check_circle else R.drawable.ic_warning
             ivQualityMotion.setImageResource(icon(q.motionScore))
             ivQualityLight.setImageResource(icon(q.lightingScore))
-            ivQualityFace.setImageResource(icon(q.faceScore))
+            ivQualityFace.setImageResource(icon(minOf(q.faceScore, q.signalScore)))
+        }
+
+        viewModel.roiOverlay.observe(viewLifecycleOwner) { overlay ->
+            if (overlay == null) {
+                faceOverlayView.updateOverlay(null, null, null, FaceOverlayState.BAD)
+            } else {
+                faceOverlayView.updateOverlay(
+                    overlay.faceBounds, overlay.rois, overlay.mapper, overlay.state
+                )
+            }
         }
 
         viewModel.debugInfo.observe(viewLifecycleOwner) { info ->
             tvDebug.text = info
             tvDebug.setTextColor(when {
-                info.contains("FLAT")                        -> Color.parseColor("#FF5252")
-                info.contains("Weak", ignoreCase = true)    -> Color.parseColor("#FFA726")
-                else                                        -> Color.parseColor("#66BB6A")
+                info.contains("FLAT") || info.contains("Unstable") -> Color.parseColor("#FF5252")
+                info.contains("Warming") || info.contains("Stabilising") || info.contains("Locking") -> Color.parseColor("#FFD54F")
+                info.contains("Weak", ignoreCase = true)         -> Color.parseColor("#FFA726")
+                else                                             -> Color.parseColor("#66BB6A")
             })
         }
     }

@@ -1,6 +1,7 @@
 package com.vitals.app.ui
 
 import android.app.Application
+import android.graphics.Rect
 import android.util.Log
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
@@ -13,7 +14,10 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.vitals.app.camera.CameraCoordinateMapper
+import com.vitals.app.camera.FaceRoiSet
 import com.vitals.app.camera.RppgAnalyzer
+import com.vitals.app.model.ScanFrame
 import com.vitals.app.model.SignalQuality
 import com.vitals.app.model.VitalSigns
 import com.vitals.app.processing.SignalProcessor
@@ -26,10 +30,9 @@ import java.util.concurrent.Executors
 sealed class ScanState {
     object Ready          : ScanState()
     object WaitingForFace : ScanState()
-    /** Signal present but unstable — shows countdown to stabilise */
     data class Stabilizing(val stableFrames: Int, val requiredFrames: Int) : ScanState()
-    /** Signal lost mid-scan — buffer cleared, restarting */
     object SignalLost     : ScanState()
+    object Paused         : ScanState()
     data class Phase1(val elapsed: Int, val total: Int, val liveHr: Int?) : ScanState()
     data class Phase1Done(val hr: Int) : ScanState()
     data class Phase2(val elapsed: Int, val total: Int, val hr: Int, val sys: Int?, val dia: Int?) : ScanState()
@@ -39,21 +42,27 @@ sealed class ScanState {
     data class Error(val message: String) : ScanState()
 }
 
+enum class FaceOverlayState { BAD, WARMING, GOOD }
+
+/** Overlay data for debug visualization on camera preview */
+data class RoiOverlay(
+    val faceBounds: Rect?,
+    val rois: FaceRoiSet?,
+    val mapper: CameraCoordinateMapper?,
+    val state: FaceOverlayState
+)
+
 @ExperimentalGetImage
 class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val TAG = "ScanViewModel"
-
-        // Signal must be above this stddev to be considered stable
-        private const val MIN_SIGNAL_STD = 0.5
-
-        // Must have this many consecutive stable frames before we start accepting data
-        // 60 frames = 2 seconds at 30fps — ensures face/device is truly steady
+        private const val MIN_SIGNAL_STD = RppgAnalyzer.MIN_PULSE_STD
+        private const val MAX_SIGNAL_STD = RppgAnalyzer.MAX_PULSE_STD
         private const val STABLE_FRAMES_REQUIRED = 60
-
-        // If signal drops below threshold for this many frames mid-scan, reset buffer
-        private const val UNSTABLE_FRAMES_BEFORE_RESET = 45  // 1.5s
+        private const val STABLE_BAD_BEFORE_RESET = 30
+        private const val UNSTABLE_FRAMES_BEFORE_RESET = 90
+        private const val PAUSED_AFTER_FRAMES = 25
     }
 
     private val processor = SignalProcessor(targetFps = 30)
@@ -63,54 +72,53 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     val waveform:      LiveData<FloatArray>    get() = _waveform
     val signalQuality: LiveData<SignalQuality> get() = _signalQuality
     val debugInfo:     LiveData<String>        get() = _debugInfo
+    val roiOverlay:    LiveData<RoiOverlay?>    get() = _roiOverlay
 
     private val _scanState     = MutableLiveData<ScanState>(ScanState.Ready)
     private val _scanProgress  = MutableLiveData(0)
     private val _waveform      = MutableLiveData<FloatArray>()
     private val _signalQuality = MutableLiveData<SignalQuality>()
     private val _debugInfo     = MutableLiveData<String>()
+    private val _roiOverlay    = MutableLiveData<RoiOverlay?>()
 
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var safetyJob: Job? = null
+    private var analyzer: RppgAnalyzer? = null
 
-    @Volatile private var scanActive      = false
-    @Volatile private var phase1Done      = false
-    @Volatile private var finalizing      = false
-    @Volatile private var confirmedHR     = 0
-
-    // Stability tracking
-    @Volatile private var stableFrameCount   = 0   // consecutive frames with good signal
-    @Volatile private var unstableFrameCount = 0   // consecutive frames with bad signal mid-scan
-    @Volatile private var isStabilized       = false // true once we've hit STABLE_FRAMES_REQUIRED
-    @Volatile private var frameCounter       = 0   // for throttling HR estimates
-
-    private var analyzerRef: RppgAnalyzer? = null
+    @Volatile private var scanActive = false
+    @Volatile private var phase1Done = false
+    @Volatile private var finalizing = false
+    @Volatile private var confirmedHR = 0
+    @Volatile private var stableFrameCount = 0
+    @Volatile private var unstableFrameCount = 0
+    @Volatile private var isStabilized = false
+    @Volatile private var frameCounter = 0
+    @Volatile private var badStableFrames = 0
 
     private val faceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setMinFaceSize(0.15f)
             .build()
     )
 
-    // ── Public API ────────────────────────────────────────────────────────────
-
     fun startScan() {
         safetyJob?.cancel()
         processor.reset()
-        scanActive        = true
-        phase1Done        = false
-        finalizing        = false
-        confirmedHR       = 0
-        stableFrameCount  = 0
+        // Keep greenHistory + signal latch from pre-scan — don't resetTracking()
+        scanActive = true
+        phase1Done = false
+        finalizing = false
+        confirmedHR = 0
+        stableFrameCount = 0
         unstableFrameCount = 0
-        isStabilized      = false
-        frameCounter      = 0
+        badStableFrames = 0
+        isStabilized = false
+        frameCounter = 0
         _scanProgress.value = 0
-        _scanState.value  = ScanState.WaitingForFace
-
+        _scanState.value = ScanState.WaitingForFace
         safetyJob = viewModelScope.launch {
             delay(120_000)
             if (scanActive) finalize()
@@ -119,140 +127,147 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopScan() {
         safetyJob?.cancel()
-        scanActive         = false
-        finalizing         = false
-        phase1Done         = false
-        isStabilized       = false
-        stableFrameCount   = 0
+        scanActive = false
+        finalizing = false
+        phase1Done = false
+        isStabilized = false
+        stableFrameCount = 0
         unstableFrameCount = 0
         processor.reset()
+        analyzer?.resetTracking()
         _scanProgress.value = 0
-        _scanState.value   = ScanState.Ready
+        _roiOverlay.value = null
+        _scanState.value = ScanState.Ready
     }
-
-    // ── Camera binding ────────────────────────────────────────────────────────
 
     fun bindCamera(
         cameraProvider: ProcessCameraProvider,
         lifecycleOwner: androidx.lifecycle.LifecycleOwner,
         surfaceProvider: Preview.SurfaceProvider
     ) {
-        val preview = Preview.Builder().build()
-            .also { it.setSurfaceProvider(surfaceProvider) }
+        val preview = Preview.Builder().build().also { it.setSurfaceProvider(surfaceProvider) }
 
-        val analyzer = RppgAnalyzer(processor, faceDetector) { _, _, quality, faceBounds, signalStd, debugInfo ->
+        val rppgAnalyzer = RppgAnalyzer(processor, faceDetector, isFrontCamera = true) {
+            quality, faceBounds, signalStd, sample, rois, mapper, debugInfo ->
 
             _debugInfo.postValue(debugInfo)
             _signalQuality.postValue(quality)
+
+            val roisOk = sample?.roisValid == true
+            val signalOk = sample?.signalLatchedGood == true &&
+                !sample.pulseWarmingUp &&
+                signalStd <= MAX_SIGNAL_STD
+            val overlayState = when {
+                faceBounds == null || sample == null -> FaceOverlayState.BAD
+                !roisOk || quality.lightingScore <= 0.5f -> FaceOverlayState.BAD
+                quality.motionScore <= 0.35f -> FaceOverlayState.BAD
+                sample.pulseWarmingUp -> FaceOverlayState.WARMING
+                sample.signalLatchedGood -> FaceOverlayState.GOOD
+                else -> FaceOverlayState.BAD
+            }
+            _roiOverlay.postValue(RoiOverlay(faceBounds, rois, mapper, overlayState))
 
             if (!scanActive) return@RppgAnalyzer
 
             frameCounter++
 
-            // ── No face ───────────────────────────────────────────────────
-            if (faceBounds == null) {
-                // Face lost — reset everything, user must stabilise again
+            if (faceBounds == null || sample == null) {
                 if (isStabilized) {
-                    Log.d(TAG, "Face lost mid-scan — resetting buffer")
                     processor.reset()
-                    phase1Done         = false
-                    isStabilized       = false
-                    confirmedHR        = 0
+                    phase1Done = false
+                    isStabilized = false
+                    confirmedHR = 0
                 }
-                stableFrameCount   = 0
+                stableFrameCount = 0
                 unstableFrameCount = 0
                 _scanState.postValue(ScanState.WaitingForFace)
                 return@RppgAnalyzer
             }
 
-            val signalOk = signalStd >= MIN_SIGNAL_STD
-
-            // ── Not yet stabilised — count stable frames ───────────────────
             if (!isStabilized) {
-                if (signalOk) {
+                if (signalOk && sample.roisValid) {
+                    badStableFrames = 0
                     stableFrameCount++
                     _scanState.postValue(ScanState.Stabilizing(stableFrameCount, STABLE_FRAMES_REQUIRED))
-                    Log.d(TAG, "Stabilizing: $stableFrameCount / $STABLE_FRAMES_REQUIRED (σ=${"%.2f".format(signalStd)})")
-
                     if (stableFrameCount >= STABLE_FRAMES_REQUIRED) {
-                        // Stable! Start accepting frames
-                        isStabilized       = true
+                        isStabilized = true
                         unstableFrameCount = 0
-                        processor.reset()   // clear any frames collected before stable
-                        Log.d(TAG, "✅ Signal stabilised — starting data collection")
+                        processor.reset()
+                        Log.d(TAG, "✅ Stabilised — collecting with multi-ROI")
                     }
                 } else {
-                    // Signal not good — reset counter, keep waiting
-                    if (stableFrameCount > 0) {
-                        Log.d(TAG, "Stability broken (σ=${"%.2f".format(signalStd)}) — resetting counter")
+                    badStableFrames++
+                    if (badStableFrames >= STABLE_BAD_BEFORE_RESET) {
+                        stableFrameCount = 0
+                        badStableFrames = 0
                     }
-                    stableFrameCount = 0
-                    _scanState.postValue(ScanState.Stabilizing(0, STABLE_FRAMES_REQUIRED))
+                    _scanState.postValue(ScanState.Stabilizing(stableFrameCount, STABLE_FRAMES_REQUIRED))
                 }
                 return@RppgAnalyzer
             }
 
-            // ── Stabilised — check if signal drops mid-scan ────────────────
-            if (!signalOk) {
+            // Mid-scan: pause collection on brief dips — don't reset buffer immediately
+            if (!signalOk || !sample.roisValid) {
                 unstableFrameCount++
-                Log.d(TAG, "Unstable mid-scan: $unstableFrameCount / $UNSTABLE_FRAMES_BEFORE_RESET (σ=${"%.2f".format(signalStd)})")
-
-                if (unstableFrameCount >= UNSTABLE_FRAMES_BEFORE_RESET) {
-                    // Signal lost too long — clear buffer, go back to stabilising
-                    Log.d(TAG, "❌ Signal lost mid-scan — clearing buffer and re-stabilising")
-                    processor.reset()
-                    phase1Done         = false
-                    confirmedHR        = 0
-                    isStabilized       = false
-                    stableFrameCount   = 0
-                    unstableFrameCount = 0
-                    _scanState.postValue(ScanState.SignalLost)
-                } else {
-                    // Short instability — hold current state, don't add frame
+                when {
+                    unstableFrameCount >= UNSTABLE_FRAMES_BEFORE_RESET -> {
+                        Log.d(TAG, "❌ Signal/ROI lost — re-stabilising")
+                        processor.reset()
+                        phase1Done = false
+                        confirmedHR = 0
+                        isStabilized = false
+                        stableFrameCount = 0
+                        unstableFrameCount = 0
+                        badStableFrames = 0
+                        _scanState.postValue(ScanState.SignalLost)
+                    }
+                    unstableFrameCount >= PAUSED_AFTER_FRAMES -> {
+                        _scanState.postValue(ScanState.Paused)
+                    }
                 }
                 return@RppgAnalyzer
             }
 
-            // ── Signal is stable and good — accept this frame ──────────────
             unstableFrameCount = 0
+            if (_scanState.value is ScanState.Paused) {
+                restoreScanPhaseState(processor.getBufferedSeconds())
+            }
             val cx = faceBounds.centerX().toFloat()
             val cy = faceBounds.centerY().toFloat()
-            analyzerRef?.acceptFrame(analyzerRef!!.lastR, analyzerRef!!.lastG, analyzerRef!!.lastB, cx, cy)
+            processor.addFrame(
+                ScanFrame(sample.rMean, sample.gMean, sample.bMean, sample.foreheadG, sample.cheekG),
+                cx, cy
+            )
 
-            // Waveform update
             if (frameCounter % 15 == 0) {
                 _waveform.postValue(processor.getWaveformForDisplay(8))
             }
 
             val elapsed = processor.getBufferedSeconds()
 
-            // ── PHASE 2 ───────────────────────────────────────────────────
             if (phase1Done) {
                 if (!processor.isReadyForBP()) {
-                    val bpElapsed  = elapsed - SignalProcessor.MIN_SCAN_SECONDS
+                    val bpElapsed = elapsed - SignalProcessor.MIN_SCAN_SECONDS
                     val bpRequired = SignalProcessor.IDEAL_SCAN_SECONDS - SignalProcessor.MIN_SCAN_SECONDS
                     val pct = 50 + ((bpElapsed.toFloat() / bpRequired) * 50).toInt().coerceIn(0, 49)
                     _scanProgress.postValue(pct)
                     _scanState.postValue(ScanState.Phase2(bpElapsed, bpRequired, confirmedHR, null, null))
-                } else {
-                    if (!finalizing) finalize()
+                } else if (!finalizing) {
+                    finalize()
                 }
                 return@RppgAnalyzer
             }
 
-            // ── PHASE 1 ───────────────────────────────────────────────────
-            val pct = ((elapsed.toFloat() / SignalProcessor.MIN_SCAN_SECONDS) * 50)
-                .toInt().coerceIn(0, 49)
+            val pct = ((elapsed.toFloat() / SignalProcessor.MIN_SCAN_SECONDS) * 50).toInt().coerceIn(0, 49)
             _scanProgress.postValue(pct)
             _scanState.postValue(ScanState.Phase1(elapsed, SignalProcessor.MIN_SCAN_SECONDS, null))
 
-            // Try to confirm HR once we have enough frames — check every 3s
             if (processor.hasEnoughData() && !phase1Done && !finalizing && frameCounter % 90 == 0) {
                 val hrResult = processor.estimateHeartRateWithConfidence()
                 if (hrResult != null && hrResult.first in 40.0..200.0) {
                     confirmedHR = hrResult.first.toInt()
-                    phase1Done  = true
-                    Log.d(TAG, "✅ Phase 1 confirmed: $confirmedHR BPM")
+                    phase1Done = true
+                    Log.d(TAG, "✅ Phase 1: $confirmedHR BPM")
                     viewModelScope.launch {
                         _scanProgress.postValue(50)
                         _scanState.postValue(ScanState.Phase1Done(confirmedHR))
@@ -264,19 +279,17 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                             ))
                         }
                     }
-                } else {
-                    Log.d(TAG, "HR estimate still null after ${elapsed}s — collecting more frames")
                 }
             }
         }
 
-        analyzerRef = analyzer
+        analyzer = rppgAnalyzer
 
         val imageAnalysis = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
             .build()
-            .also { it.setAnalyzer(cameraExecutor, analyzer) }
+            .also { it.setAnalyzer(cameraExecutor, rppgAnalyzer) }
 
         try {
             cameraProvider.unbindAll()
@@ -288,7 +301,15 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ── Finalize ──────────────────────────────────────────────────────────────
+    private fun restoreScanPhaseState(elapsed: Int) {
+        if (phase1Done) {
+            val bpElapsed = elapsed - SignalProcessor.MIN_SCAN_SECONDS
+            val bpRequired = SignalProcessor.IDEAL_SCAN_SECONDS - SignalProcessor.MIN_SCAN_SECONDS
+            _scanState.postValue(ScanState.Phase2(bpElapsed.coerceAtLeast(0), bpRequired, confirmedHR, null, null))
+        } else {
+            _scanState.postValue(ScanState.Phase1(elapsed, SignalProcessor.MIN_SCAN_SECONDS, null))
+        }
+    }
 
     private fun finalize() {
         if (finalizing) return
@@ -318,11 +339,11 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             _scanState.postValue(ScanState.Complete(VitalSigns(
-                heartRateBpm        = bpm.toInt(),
+                heartRateBpm = bpm.toInt(),
                 heartRateConfidence = hrConf,
-                systolicBp          = bp?.first,
-                diastolicBp         = bp?.second,
-                bpConfidence        = if (bp != null) 0.4f else null,
+                systolicBp = bp?.first,
+                diastolicBp = bp?.second,
+                bpConfidence = if (bp != null) 0.4f else null,
                 scanDurationSeconds = processor.getBufferedSeconds()
             )))
         }

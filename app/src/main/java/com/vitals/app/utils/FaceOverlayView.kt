@@ -4,6 +4,9 @@ import android.content.Context
 import android.graphics.*
 import android.util.AttributeSet
 import android.view.View
+import com.vitals.app.camera.CameraCoordinateMapper
+import com.vitals.app.camera.FaceRoiSet
+import com.vitals.app.ui.FaceOverlayState
 
 class FaceOverlayView @JvmOverloads constructor(
     context: Context,
@@ -11,77 +14,97 @@ class FaceOverlayView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     private var faceBounds: RectF? = null
-    private var isGoodQuality = false
+    private var roiSet: FaceRoiSet? = null
+    private var mapper: CameraCoordinateMapper? = null
+    private var overlayState = FaceOverlayState.BAD
 
-    private val goodPaint = Paint().apply {
-        color = Color.argb(200, 0, 230, 100)
+    private val facePaint = Paint().apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3f
-        pathEffect = DashPathEffect(floatArrayOf(20f, 10f), 0f)
+        strokeWidth = 2f
+        pathEffect = DashPathEffect(floatArrayOf(16f, 8f), 0f)
     }
 
-    private val badPaint = Paint().apply {
-        color = Color.argb(200, 255, 80, 80)
+    private val hrPaint = Paint().apply {
+        color = Color.argb(180, 0, 200, 255)
         style = Paint.Style.STROKE
-        strokeWidth = 3f
-        pathEffect = DashPathEffect(floatArrayOf(20f, 10f), 0f)
+        strokeWidth = 2.5f
     }
 
-    private val cornerPaint = Paint().apply {
+    private val foreheadPaint = Paint().apply {
+        color = Color.argb(200, 255, 193, 7)
         style = Paint.Style.STROKE
-        strokeWidth = 5f
-        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 2.5f
     }
 
-    fun updateBounds(bounds: android.graphics.Rect?) {
-        if (bounds == null) {
-            faceBounds = null
+    private val cheekPaint = Paint().apply {
+        color = Color.argb(200, 76, 175, 80)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 22f
+        setShadowLayer(3f, 0f, 0f, Color.BLACK)
+    }
+
+    fun updateOverlay(
+        bounds: android.graphics.Rect?,
+        rois: FaceRoiSet?,
+        coordinateMapper: CameraCoordinateMapper?,
+        state: FaceOverlayState
+    ) {
+        mapper = coordinateMapper
+        overlayState = state
+        roiSet = rois
+
+        val m = mapper
+        if (bounds != null && m != null && width > 0 && height > 0) {
+            faceBounds = m.analysisToView(bounds, width, height)
         } else {
-            // Scale from image coordinates to view coordinates
-            val scaleX = width.toFloat() / 480f   // adjust to your analysis resolution
-            val scaleY = height.toFloat() / 640f
-
-            faceBounds = RectF(
-                bounds.left * scaleX,
-                bounds.top * scaleY,
-                bounds.right * scaleX,
-                bounds.bottom * scaleY
-            )
+            faceBounds = null
         }
         invalidate()
     }
 
-    fun setQuality(good: Boolean) {
-        isGoodQuality = good
-        invalidate()
+    private fun mapRoi(r: android.graphics.Rect): RectF? {
+        val m = mapper ?: return null
+        if (width <= 0 || height <= 0) return null
+        return m.analysisToView(r, width, height)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val bounds = faceBounds ?: return
 
-        val paint = if (isGoodQuality) goodPaint else badPaint
-        cornerPaint.color = paint.color
+        facePaint.color = when (overlayState) {
+            FaceOverlayState.GOOD    -> Color.argb(160, 0, 230, 100)
+            FaceOverlayState.WARMING -> Color.argb(160, 255, 193, 7)
+            FaceOverlayState.BAD     -> Color.argb(160, 255, 80, 80)
+        }
 
-        // Draw dashed rectangle
-        canvas.drawRoundRect(bounds, 12f, 12f, paint)
+        roiSet?.let { rois ->
+            mapRoi(rois.forehead)?.let { r ->
+                canvas.drawRect(r, foreheadPaint)
+                canvas.drawText("FH", r.left + 4, r.top + 20, labelPaint)
+            }
+            mapRoi(rois.leftCheek)?.let { r ->
+                canvas.drawRect(r, cheekPaint)
+                canvas.drawText("L", r.left + 4, r.top + 20, labelPaint)
+            }
+            mapRoi(rois.rightCheek)?.let { r ->
+                canvas.drawRect(r, cheekPaint)
+                canvas.drawText("R", r.left + 4, r.top + 20, labelPaint)
+            }
+            mapRoi(rois.hrLeft)?.let { r ->
+                canvas.drawRect(r, hrPaint)
+                canvas.drawText("HR", r.left + 4, r.top + 20, labelPaint)
+            }
+            mapRoi(rois.hrRight)?.let { r ->
+                canvas.drawRect(r, hrPaint)
+                canvas.drawText("HR", r.left + 4, r.top + 20, labelPaint)
+            }
+        }
 
-        // Draw corner accents
-        val len = 30f
-        val l = bounds.left; val t = bounds.top
-        val r = bounds.right; val b = bounds.bottom
-
-        // Top-left
-        canvas.drawLine(l, t + len, l, t, cornerPaint)
-        canvas.drawLine(l, t, l + len, t, cornerPaint)
-        // Top-right
-        canvas.drawLine(r - len, t, r, t, cornerPaint)
-        canvas.drawLine(r, t, r, t + len, cornerPaint)
-        // Bottom-left
-        canvas.drawLine(l, b - len, l, b, cornerPaint)
-        canvas.drawLine(l, b, l + len, b, cornerPaint)
-        // Bottom-right
-        canvas.drawLine(r - len, b, r, b, cornerPaint)
-        canvas.drawLine(r, b - len, r, b, cornerPaint)
+        faceBounds?.let { canvas.drawRoundRect(it, 8f, 8f, facePaint) }
     }
 }
